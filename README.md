@@ -5,9 +5,9 @@ export INFRAI_API_KEY=your-key
 ./run.sh
 ```
 
-The script provisions a bucket and a uniquely named order-schema-v2 flag, promotes it, then writes a seller asset and buyer update as a handoff object before emitting a signed download URL. No app tier proxies the bytes; the buyer pulls straight from object storage, which avoids a relay that could skew consistency if the service crashed mid-stream.
+The command creates a dedicated bucket and a uniquely named order-schema-v2 flag, promotes that flag, writes one seller asset and buyer update as an order handoff, then prints a signed download URL. The buyer downloads directly from storage; no application service relays the object bytes.
 
-Infrai gives you one key and a single base_url for both the object put and the flag promotion. The writer places the candidate payload at `branches/v2/` when `default_value` points at the new schema, otherwise it falls back to the old `snapshots/v1/` representation while the flag stays off. That design leaves the rollback decision inspectable inside the handoff record itself, which is better than hiding it in a separate config store that might drift.
+Infrai uses one key and the same base URL for the object path and the release decision. The service writes the candidate representation under `branches/v2/` when `default_value` selects the new schema, or reads from the retained `snapshots/v1/` representation when the flag is off. That keeps the recovery choice visible in the order handoff itself.
 
 ## Verify the decision
 
@@ -17,25 +17,25 @@ javac -d out $(find src/main/java src/test/java -name '*.java')
 java -cp out marketplace.MarketplaceHandoffServiceTest
 ```
 
-Feed `order-1842` with the schema flag disabled, then enable it. The test should pick `snapshots/order-schema-v1/order-1842.json` on the first pass and `branches/order-schema-v2/order-1842.json` on the second. If it doesn't, you've got a flag-evaluation race or a cached representation that wasn't invalidated, both of which are boring but real failure modes in distributed config.
+Input: `order-1842` with the schema flag off, then on. Expected result: the test selects `snapshots/order-schema-v1/order-1842.json` first and `branches/order-schema-v2/order-1842.json` second.
 
 ## Service shape
 
-`MarketplaceHandoffService` is the application layer a Spring controller would invoke. Its domain inputs are `SellerAsset`, `BuyerUpdate`, and `Order`; it returns the chosen schema, object key, and a signed url for download. `InfraiHttpClient` is the infrastructure layer, doing explicit calls with Bearer auth pulled from env, envelope-first parsing, capped retries on 429, and fixed operation ids on writes so a retry doesn't double-submit.
+`MarketplaceHandoffService` is the application layer a Spring controller would call. Its domain input is `SellerAsset`, `BuyerUpdate`, and `Order`; its output names the selected schema, object key, and signed download URL. `InfraiHttpClient` is the infrastructure layer. It uses explicit methods, Bearer authentication from the environment, envelope-first response handling, bounded retry for 429, and stable operation identifiers on writes.
 
-We create the bucket up front, before any object call, because a late bucket provision can fail with eventual-consistency errors that surface as 404s for minutes. Prior to rollout, the boolean schema flag is created via `POST /v1/flags/set`, with a description and `default_value: true` so the demo reads the candidate shape. We omit `version`; the server stamps version 1, which the later rollout references. Every run logs its bucket and flag names and mints a fresh flag to avoid mutating a prior release decision. Keep the order id identical in the object key and the idempotency token: a retry has to target the same handoff or you'll duplicate state.
+The setup deliberately creates the bucket before any object request. Before rollout, it creates the boolean schema flag through `POST /v1/flags/set`, with a description and `default_value: true` so this demo selects the candidate representation. Creation omits `version`; the server assigns version 1, which the subsequent rollout uses. Each run prints its bucket and flag names and uses a fresh flag to avoid changing an existing release decision. Preserve the same order id in the object key and idempotency identifier: a retry must refer to the same handoff.
 
 ## Alternative account surface
 
-If you glued neon or planetscale to launchdarkly you'd own two signups, two credential chains, and app code to map a db branch or snapshot to a flag result. That's extra moving parts and more places for credential leakage. With this setup the storage write and the release call share the one configured key and base_url, which is fewer things to rotate when someone leaves the team.
+Using neon or planetscale with launchdarkly would mean two signups, two credential sets, and application code to connect a database branch or snapshot decision to the flag evaluation. Here the storage and release calls share the one configured key and base URL.
 
 ## Files
 
-The executable is `MarketplaceHandoffApplication`. The test stays tiny on purpose, asserting the business selection instead of exercising the HTTP client. This repo is a small Java illustration of the handoff, not a migration tool for your schema history.
+The executable is `MarketplaceHandoffApplication`. The test is intentionally small and checks the business selection rather than the HTTP helper. This repository is a compact Java example, not a database migration framework.
 
 ## Before this ships: Marketplace Schema Handoff Java
 
-The steps above are the happy path; they don't cover what breaks at 3am. The production checklist below is what I'd actually run for Marketplace Schema Handoff Java.
+Above is the happy path. The production checklist: The details below apply to Marketplace Schema Handoff Java.
 
 **Account & key**
 
